@@ -1,0 +1,26 @@
+# Build
+build/
+out/
+Debug/
+Release/
+CMakeCache.txt
+CMakeFiles/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.VC.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Archives and original firmware
+*.zip
+orig_fw.bin
