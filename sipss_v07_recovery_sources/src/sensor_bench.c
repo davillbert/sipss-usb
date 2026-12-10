@@ -1,6 +1,7 @@
 #include "sensor_bench.h"
 #include "bench_log.h"
 #include "board.h"
+#include "bench_uart.h"
 /* Independent, periodic sensor-only acquisition. No application feedback. */
 static uint8_t cache[48];
 static sensor_values_t imu,baro;
@@ -25,7 +26,10 @@ void sensor_bench_poll(void){
     /* Record raw data and its per-acquisition validity, not the cached values. */
     if(!v.imu_valid)raw[1]&=(uint8_t)~4u;
     if(!v.baro_valid)raw[1]&=(uint8_t)~8u;
+    uint32_t before=bench_log_count();
     bench_log_append(raw);
+    uint32_t after=bench_log_count();
+    bench_uart_sample(raw,after>before?before:UINT32_MAX);
 }
 void sensor_bench_snapshot(uint8_t out[48]){
     for(unsigned i=0;i<48;i++)out[i]=cache[i];

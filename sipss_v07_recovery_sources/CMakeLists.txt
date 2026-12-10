@@ -30,6 +30,7 @@ set(APP_SOURCES
     src/usb_protocol.c
     src/sipss_fields.c
     src/sensor_bench.c
+    src/bench_uart.c
     src/sensor_convert.c
     src/bench_log.c
     ${HAL_DIR}/Src/stm32f4xx_hal_i2c.c

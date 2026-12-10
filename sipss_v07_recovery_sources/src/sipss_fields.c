@@ -10,6 +10,7 @@
 #include "board.h"
 #include "sensor_bench.h"
 #include "bench_log.h"
+#include "bench_uart.h"
 #endif
 static uint32_t test_parameter=123;
 static uint32_t sim_state;
@@ -42,7 +43,8 @@ static const struct {const char *name;uint8_t rw,type;} extra[]={
     {"imu_age_ms",0,TYPE_U32},{"baro_age_ms",0,TYPE_U32},
     {"log_rate_hz",1,TYPE_U32},{"log_active",0,TYPE_BOOL},{"log_records",0,TYPE_U32},
     {"log_size",0,TYPE_U32},{"log_capacity",0,TYPE_U32},{"log_dirty",0,TYPE_BOOL},
-    {"log_layout_ok",0,TYPE_BOOL},{"log_io_error",0,TYPE_BOOL}
+    {"log_layout_ok",0,TYPE_BOOL},{"log_io_error",0,TYPE_BOOL},
+    {"uart_tx_enabled",1,TYPE_U32},{"uart_tx_sent",0,TYPE_U32},{"uart_tx_dropped",0,TYPE_U32}
 };
 #define LEGACY_COUNT (sizeof fields/sizeof fields[0])
 #define EXT_COUNT (LEGACY_COUNT+sizeof extra/sizeof extra[0])
@@ -61,6 +63,9 @@ static int ext_value(unsigned i,uint32_t *v){
     case 18:*v=!!(bench_log_flags()&2);break;
     case 19:*v=!!(bench_log_flags()&8);break;
     case 20:*v=!!(bench_log_flags()&16);break;
+    case 21:*v=bench_uart_enabled();break;
+    case 22:*v=bench_uart_sent();break;
+    case 23:*v=bench_uart_dropped();break;
     default:return 0;
     }
     return 1;
@@ -78,6 +83,7 @@ static int bench_handle(uint8_t cmd,uint8_t seq,const uint8_t *p,uint16_t n){
             v=get32(p+1);
             if(i==5)test_parameter=v;
             else if(i==LEGACY_COUNT+13){if(bench_log_flags()&1){protocol_status(cmd,seq,4);return 1;}if(!sensor_bench_set_rate(v)){protocol_status(cmd,seq,1);return 1;}}
+            else if(i==LEGACY_COUNT+21){if(!bench_uart_set(v)){protocol_status(cmd,seq,1);return 1;}}
             else {protocol_status(cmd,seq,4);return 1;}
         }
         if(!ext_value(i,&v)){protocol_status(cmd,seq,7);return 1;}

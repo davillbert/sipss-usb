@@ -5,6 +5,7 @@ import struct
 import zlib
 from pathlib import Path
 from sensor_decode import decode
+from log_metadata import FIELDS, clean_metadata, read_binary_metadata
 
 RECORD_SIZE = 64
 MAGIC = b'LOG1'
@@ -23,14 +24,16 @@ def records(data):
             raise ValueError(f'Invalid journal record {off//RECORD_SIZE}: sequence/commit/CRC')
         yield {'record':seq,**decode(b[4:52])}
 
-def export_csv(data,path):
+def export_csv(data,path,metadata=None):
     # Validate all data first; do not silently export corrupted records.
     rows=list(records(data))
+    meta=clean_metadata(metadata)
     with open(path,'w',encoding='utf-8',newline='') as f:
-        w=csv.DictWriter(f,fieldnames=COLUMNS);w.writeheader();w.writerows(rows)
+        w=csv.DictWriter(f,fieldnames=COLUMNS+FIELDS);w.writeheader();w.writerows({**row, **meta} for row in rows)
     return len(rows)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('input');p.add_argument('output');a=p.parse_args()
-    print(f'{export_csv(Path(a.input).read_bytes(),a.output)} records')
+    data=Path(a.input).read_bytes()
+    print(f'{export_csv(data,a.output,read_binary_metadata(a.input,data))} records')
 if __name__=='__main__':main()

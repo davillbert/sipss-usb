@@ -1,6 +1,7 @@
 #include "board.h"
 #include "sensor_bench.h"
 #include "bench_log.h"
+#include "bench_uart.h"
 #include "sipss_logic.h"
 #include "flash_map.h"
 #include "flash_prog.h"
@@ -36,5 +37,5 @@ int main(void) {
     sipss_init();
     bench_log_init();
     sensor_bench_init();
-    for(;;) { protocol_poll(); sipss_poll(); sensor_bench_poll(); }
+    for(;;) { protocol_poll(); sipss_poll(); sensor_bench_poll(); bench_uart_poll(); }
 }

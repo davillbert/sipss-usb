@@ -3,11 +3,15 @@ import argparse
 import cmd
 import struct
 import time
+import threading
+import multiprocessing
 import zlib
 from pathlib import Path
 from usb_flash import Boot, serial, list_ports
 from sensor_decode import decode
 from log_decode import records, export_csv, RECORD_SIZE
+from log_metadata import now_iso, save_binary_metadata
+from sipss_live_telemetry import LiveTelemetry
 
 NAMES = ('BOOT','FW1','FW2')
 PING, BEGIN, DATA, END, ABORT = 1, 0x10, 0x11, 0x12, 0x13
@@ -31,9 +35,13 @@ class Link:
         self.port = port
         self.device = None
         self.info = None
+        self.recording_started_at_pc = None
+        self.recording_stopped_at_pc = None
     def close(self):
         device, self.device = self.device, None
         self.info = None
+        self.recording_started_at_pc = None
+        self.recording_stopped_at_pc = None
         if device:
             try: device.close()
             except (OSError, serial.SerialException): pass
@@ -134,8 +142,14 @@ class Link:
             data.extend(r)
         list(records(data))
         path=Path(path)
-        if path.suffix.lower()=='.csv': export_csv(data,path)
-        else: path.write_bytes(data)
+        meta = dict(recording_started_at_pc=self.recording_started_at_pc,
+                    recording_stopped_at_pc=self.recording_stopped_at_pc,
+                    downloaded_at_pc=now_iso())
+        if path.suffix.lower()=='.csv': export_csv(data,path,meta)
+        else:
+            path.write_bytes(data)
+            save_binary_metadata(path,data,meta)
+        print('[INFO] PC timestamps:', meta)
         print(f'[OK] {count} records, {len(data)} bytes -> {path}')
     def update(self,slot,path):
         raw=Path(path).read_bytes()
@@ -166,20 +180,21 @@ class Link:
         print(f'[OK] {NAMES[slot]} written; remains in BOOT. Use fw1/fw2 to run.')
 
 class Console(cmd.Cmd):
-    intro='SIPSS USB Console v0.7 — sensor bench; help for commands'
+    intro='SIPSS USB Console v0.9-PC — sensor bench / live telemetry; help for commands'
     def __init__(self,link):
-        super().__init__(); self.link=link; self.refresh()
+        super().__init__(); self.link=link; self.usb_lock=threading.RLock(); self.telemetry=None; self.refresh()
     def refresh(self):
         image = self.link.image
         self.prompt=f'sipss[{NAMES[image] if image is not None else "DISCONNECTED"}]> '
     def onecmd(self,line):
-        try: return super().onecmd(line)
-        except (OSError, TimeoutError, serial.SerialException) as e:
-            self.link.close()
-            print('[ERROR]',e, '; use reconnect')
-        except (RuntimeError, ValueError, KeyError) as e:
-            print('[ERROR]',e)
-        finally: self.refresh()
+        with self.usb_lock:
+            try: return super().onecmd(line)
+            except (OSError, TimeoutError, serial.SerialException) as e:
+                self.link.close()
+                print('[ERROR]',e, '; use reconnect')
+            except (RuntimeError, ValueError, KeyError) as e:
+                print('[ERROR]',e)
+            finally: self.refresh()
     def emptyline(self): pass
     def do_ping(self,arg):
         """ping — current image and validity metadata"""
@@ -210,9 +225,18 @@ class Console(cmd.Cmd):
             print(f'active={bool(flags&1)} dirty={bool(flags&2)} full={bool(flags&4)} layout_ok={bool(flags&8)} io_error={bool(flags&16)}')
             print(f'records={count}/{capacity}; bytes={count*RECORD_SIZE}; rate={rate} Hz')
         elif op in ('start','stop') and not rest:
-            self.link.ok(LOG_CONTROL,bytes([op=='start']));print('[OK]',op)
+            self.link.ok(LOG_CONTROL,bytes([op=='start']))
+            if op=='start':
+                self.link.recording_started_at_pc=now_iso()
+                self.link.recording_stopped_at_pc=None
+            elif self.link.recording_started_at_pc and self.link.recording_stopped_at_pc is None:
+                self.link.recording_stopped_at_pc=now_iso()
+            print('[OK]',op)
         elif op=='erase' and rest=='CONFIRM':
-            self.link.ok(LOG_CONTROL,b'\x02ERAS',timeout=30);print('[OK] journal erased')
+            self.link.ok(LOG_CONTROL,b'\x02ERAS',timeout=30)
+            self.link.recording_started_at_pc=None
+            self.link.recording_stopped_at_pc=None
+            print('[OK] journal erased')
         elif op=='download' and rest: self.link.download_log(rest.strip('"'))
         else: raise ValueError('log start|stop|status|erase CONFIRM|download <path>')
     def do_fs(self,arg):
@@ -238,6 +262,46 @@ class Console(cmd.Cmd):
             print(f'{name:20} {value:.4f}' if isinstance(value,float) else f'{name:20} {value}')
         if not d['imu_valid'] or not d['baro_valid']:
             print('[INFO] Missing recent sample or sensor initialization failed; retry sensors.')
+    def stop_telemetry(self):
+        if self.telemetry is not None:
+            old,self.telemetry=self.telemetry,None
+            old.close()
+            print(f'[INFO] telemetry stopped; {old.samples} PC snapshots')
+            if old.error: print('[ERROR] telemetry:',old.error)
+    def do_uart(self,arg):
+        """uart on | off | status — TX-only laboratory sample export; USB remains active"""
+        op=arg.strip(); fields=self.link.fields()
+        if "uart_tx_enabled" not in fields: raise RuntimeError("UART diagnostic export not supported by this firmware")
+        if op in ("on","off"):
+            i,rw,typ,ext=fields["uart_tx_enabled"]
+            if not (rw and ext and typ==0): raise RuntimeError("Unexpected UART field format")
+            result=decode_field(typ,self.link.ok(XSET,struct.pack("<BI",i,int(op=="on"))))
+            print("[OK] UART TX", "enabled" if result else "disabled", "(USB remains active)")
+        elif op=="status":
+            for name in ("uart_tx_enabled","uart_tx_sent","uart_tx_dropped"):
+                print(name,"=",self.link.field_value(fields[name]))
+        else: raise ValueError("uart on | off | status")
+    def do_telemetry(self,arg):
+        """telemetry on [path.csv] | off | status | rate <Hz> — separate read-only PC window"""
+        op,_,rest=arg.strip().partition(' ');rest=rest.strip()
+        if op=='on':
+            if self.telemetry and self.telemetry.running(): raise ValueError('Telemetry already running')
+            self.stop_telemetry()
+            if self.link.image not in (1,2): raise ValueError('Telemetry requires FW1 or FW2')
+            self.telemetry=LiveTelemetry(self.link,self.usb_lock,getattr(self,'telemetry_rate',5),rest.strip('"') or None)
+            self.telemetry.start()
+            print('[OK] telemetry window started; USB stays owned by console')
+        elif op=='off' and not rest:self.stop_telemetry()
+        elif op=='status' and not rest:
+            x=self.telemetry
+            print(f'running={bool(x and x.running())}; snapshots={x.samples if x else 0}; rate={getattr(self,"telemetry_rate",5)} Hz')
+            if x and x.error:print('[ERROR]',x.error)
+        elif op=='rate':
+            if self.telemetry and self.telemetry.running():raise ValueError('Use telemetry off before changing rate')
+            rate=float(rest)
+            if not 0.5<=rate<=10:raise ValueError('Expected 0.5–10 Hz')
+            self.telemetry_rate=rate;print('[OK] PC telemetry rate',rate,'Hz')
+        else:raise ValueError('telemetry on [path.csv] | off | status | rate <Hz>')
     def do_boot(self,arg):
         """boot — enter bootloader and hold it"""
         self.link.boot()
@@ -270,6 +334,10 @@ class Console(cmd.Cmd):
 def main():
     parser=argparse.ArgumentParser(description=__doc__); parser.add_argument('--port'); args=parser.parse_args()
     link=Link(args.port)
-    try: link.connect(); Console(link).cmdloop()
-    finally: link.close()
-if __name__=='__main__': main()
+    console=Console(link)
+    try: link.connect(); console.refresh(); console.cmdloop()
+    finally:
+        console.stop_telemetry(); link.close()
+if __name__=='__main__':
+    multiprocessing.freeze_support()
+    main()
