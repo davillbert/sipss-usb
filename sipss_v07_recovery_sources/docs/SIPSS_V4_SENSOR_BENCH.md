@@ -4,16 +4,16 @@ Base: `92dda7109fda1aba051d3d4885e68a3e7d55ca7c`, uploaded sipss_current.zip.
 
 ## Scope
 
-This is an experimental read-only sensor acquisition update, not a complete operational firmware. Use the USB-powered board alone, with all actuator, ignition and power-stage wiring physically disconnected. No motor/actuator GPIO is configured or driven by the new board module. Existing gate/LED compatibility functions do nothing. UART text output is disabled in this bench revision. No control over a physical actuator is added.
+This remains an experimental firmware, not a certified flight build. Use the USB-powered board alone, with all actuator, ignition and power-stage wiring physically disconnected, until `vz_down_mps`, `tilt_deg` and `m5` have been checked. Pad M5 is PC8 and is held low until the descent or tilt estimate asserts it. Console commands `m5 on`, `m5 off` and `m5 auto` override that level. PB0 is M3 and is not driven. The LED is still not driven. UART text output is disabled.
 
 The original BOOT, FW slot addresses and capacities, USB CDC transport, protocol v2 framing, and GDB sources are preserved. The GDB mock is still a simulation; the prebuilt GDB ELF/HEX must not be mistaken for this updated firmware. The patch contains no ready-to-flash binaries.
 
 ## Hardware assumptions
 
-SpeedyBee F405 V4 target: ICM-42688-P on SPI1 and DPS310 on I2C1. Based on Betaflight target configuration; actual parts, power, bus behavior and calibration must be checked on the bench. I2C is not the old V3 assumption from the supplied board.c. The old LED mapping conflicted with a motor resource; both LED and gate functions are no-ops in this update.
+SpeedyBee F405 V4 target: ICM-42688-P on SPI1 and DPS310 on I2C1. Based on Betaflight target configuration; actual parts, power, bus behavior and calibration must be checked on the bench. I2C is not the old V3 assumption from the supplied board.c. The old LED mapping conflicted with a motor resource. The LED function is still a no-op. `gate_set` drives PC8, the SpeedyBee pad M5.
 
 - ICM: register identity, reset, 100 Hz configuration, and read-only sample query. Conversion uses sensor-native axes, no board-frame transformation or calibration.
-- DPS310: identify device, wait for calibration coefficients, select their temperature source, configure 4 Hz at oversampling 1, read fresh data and factory coefficients. Compensation occurs on PC. No altitude estimate, navigation or control logic is implemented.
+- DPS310: identify device, wait for calibration coefficients, select their temperature source, configure 4 Hz at oversampling 1, read fresh data and factory coefficients. Compensation of the logged raw sample still happens on the PC. The application image also runs an online vertical-channel estimate from the compensated pressure and the IMU; that estimate is what can assert PC8.
 - Invalid/not-ready data is not printed as a valid zero measurement. A query can contain valid data for just one sensor. Retry after a second to allow fresh samples.
 
 ## Apply in your existing repository

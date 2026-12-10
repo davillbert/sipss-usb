@@ -12,17 +12,23 @@ from contextlib import ExitStack
 from sensor_decode import decode
 from log_metadata import now_iso
 
-GROUPS = {
+SENSOR_GROUPS = {
     'Ускорения, g': ('ax_g','ay_g','az_g'),
     'Угловые скорости, °/с': ('gx_dps','gy_dps','gz_dps'),
     'Температура, °C': ('imu_temp_c','baro_temp_c'),
     'Давление, Па': ('pressure_pa',),
 }
-CHANNELS = tuple(k for group in GROUPS.values() for k in group)
+FUSION = ('h_rel_m','vz_down_mps','h_sigma_m','vz_sigma_mps','tilt_deg','tilt_sigma_deg','descent_ms','m5','m5_reason','m5_mode')
+TRACE_COLORS = ('#0047e0','#e85d04','#0a8f3c','#c4006a','#6d28d9','#b45309')
+GROUPS = {**SENSOR_GROUPS,
+          'Скорость снижения': ('vz_down_mps','vz_sigma_mps'),
+          'Высота': ('h_rel_m','h_sigma_m'),
+          'Наклон': ('tilt_deg','tilt_sigma_deg')}
+CHANNELS = tuple(k for group in SENSOR_GROUPS.values() for k in group)
 FIELDS = ('pc_received_at','uptime_ms','imu_id','baro_id','baro_addr',
           'imu_init','baro_init','imu_valid','baro_valid',*CHANNELS,
           'log_active','log_records','log_capacity','log_rate_hz','log_dirty',
-          'log_layout_ok','log_io_error','log_full')
+          'log_layout_ok','log_io_error','log_full',*FUSION)
 
 
 def status_fields(info):
@@ -31,6 +37,31 @@ def status_fields(info):
                 log_full=bool(flags&4),log_layout_ok=bool(flags&8),
                 log_io_error=bool(flags&16),log_records=count,log_capacity=capacity,log_rate_hz=rate)
 
+
+def _num(row, key):
+    value = row.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+def warning_of(row):
+    """Flag when descent speed, its height, tilt, or pad M5 has crossed the limit."""
+    if not row:
+        return None
+    parts = []
+    vz, height, tilt = _num(row, 'vz_down_mps'), _num(row, 'h_rel_m'), _num(row, 'tilt_deg')
+    hold = _num(row, 'descent_ms') or 0
+    reason = int(_num(row, 'm5_reason') or 0)
+    if vz is not None and vz > 10:
+        parts.append(f'скорость снижения {vz:.1f} м/с')
+        if height is not None:
+            parts.append(f'высота {height:.1f} м')
+    if hold > 0:
+        parts.append(f'удержание {int(hold)} мс')
+    if tilt is not None and tilt > 60:
+        parts.append(f'наклон {tilt:.0f}°')
+    if row.get('m5') or reason:
+        why = '+'.join(name for name, bit in (('скорость', 1), ('наклон', 2)) if reason & bit)
+        parts.append('площадка M5' + (f' ({why})' if why else ''))
+    return 'ПРЕДУПРЕЖДЕНИЕ: ' + ' · '.join(parts) if parts else None
 
 def health_states(row):
     return {'IMU_INIT': 'OK' if row['imu_init'] else 'NOT_INITIALIZED',
@@ -59,15 +90,18 @@ def gui(messages, closed, stop, rate):
     ttk.Label(panel,text='Кешированные USB-снимки; отдельны от записей Flash. Только диагностический стенд.').pack(anchor='w')
     body=ttk.Frame(panel);body.pack(fill='both',expand=True,pady=7)
     left=ttk.Frame(body);left.pack(side='left',fill='y',padx=(0,12))
-    table=ttk.Treeview(left,columns=('name','value'),show='headings',height=20)
+    table=ttk.Treeview(left,columns=('name','value'),show='headings',height=28)
     table.heading('name',text='Параметр');table.heading('value',text='Значение')
     table.column('name',width=160,stretch=False);table.column('value',width=155,stretch=False);table.pack(fill='y')
-    keys=('uptime_ms',*CHANNELS,'imu_init','baro_init','imu_valid','baro_valid','log_active','log_records','log_capacity','log_rate_hz','log_io_error','log_dirty','log_layout_ok','log_full')
+    keys=('uptime_ms',*CHANNELS,*FUSION,'imu_init','baro_init','imu_valid','baro_valid','log_active','log_records','log_capacity','log_rate_hz','log_io_error','log_dirty','log_layout_ok','log_full')
     for key in keys: table.insert('','end',iid=key,values=(key,'—'))
     right=ttk.Frame(body); right.pack(side='left',fill='both',expand=True)
     selected=tk.StringVar(value=next(iter(GROUPS)))
     ttk.Combobox(right,textvariable=selected,values=list(GROUPS),state='readonly').pack(fill='x')
-    graph=tk.Canvas(right,bg='white',highlightthickness=1,highlightbackground='#d1d5db',height=320); graph.pack(fill='both',expand=True,pady=5)
+    warn=tk.StringVar(value='Норма')
+    warn_label=tk.Label(right,textvariable=warn,bg='#e7f6ec',fg='#0b6b32',font=('Times New Roman',16,'bold'),anchor='w',padx=8,pady=6)
+    warn_label.pack(fill='x',pady=(6,0))
+    graph=tk.Canvas(right,bg='white',highlightthickness=2,highlightbackground='#9aa0a6',height=320); graph.pack(fill='both',expand=True,pady=5)
     ttk.Label(right,text='Диагностические события',font=('Times New Roman',14,'bold')).pack(anchor='w')
     events=tk.Text(right,height=9,wrap='word',bg='white',fg='#20252a',font=('Times New Roman',11),state='disabled');events.pack(fill='x')
     history=deque(maxlen=max(100,int(rate*60)));last=None;last_arrival=0.;start=time.monotonic();last_seq=None;lost=0
@@ -78,24 +112,32 @@ def gui(messages, closed, stop, rate):
     def draw():
         graph.delete('all'); w=max(graph.winfo_width(),200);h=max(graph.winfo_height(),180)
         x0,y0,x1,y1=65,25,w-15,h-50
-        names=GROUPS[selected.get()]; vals=[r.get(k) for _,r in history for k in names if isinstance(r.get(k),(float,int))]
+        names=GROUPS[selected.get()]; vals=[v for _,r in history for k in names if (v:=_num(r,k)) is not None]
         lo=min(vals) if vals else 0.;hi=max(vals) if vals else 1.
+        if 'vz_down_mps' in names: lo,hi=min(lo,0.),max(hi,12.)
+        if 'tilt_deg' in names: lo,hi=min(lo,0.),max(hi,75.)
+        if 'h_rel_m' in names: lo,hi=min(lo,-1.),max(hi,1.)
         margin=max((hi-lo)*.08,abs(hi)*.00001,.0001);lo-=margin;hi+=margin
         t1=history[-1][0] if history else 0.;t0=max(0,t1-60);t1=max(t0+1,t1)
         for i in range(5):
             y=y0+(y1-y0)*i/4;graph.create_line(x0,y,x1,y,fill='#e1e4e7');graph.create_text(x0-5,y,text=f'{hi-(hi-lo)*i/4:.5g}',anchor='e',font=('Times New Roman',10))
             x=x0+(x1-x0)*i/4;graph.create_text(x,y1+15,text=f'{t0+(t1-t0)*i/4:.1f}',font=('Times New Roman',10))
-        graph.create_line(x0,y0,x0,y1,x1,y1,fill='#52565a');graph.create_text((x0+x1)/2,h-12,text='Время ПК от начала просмотра, с',font=('Times New Roman',11))
+        graph.create_line(x0,y0,x0,y1,x1,y1,fill='#222',width=1.4);graph.create_text((x0+x1)/2,h-12,text='Время ПК от начала просмотра, с',font=('Times New Roman',11))
+        def y_of(value): return y1-(y1-y0)*(value-lo)/(hi-lo)
+        if 'vz_down_mps' in names:
+            y=y_of(10); graph.create_line(x0,y,x1,y,fill='#d00000',width=2,dash=(5,3)); graph.create_text(x1-4,y-8,text='10 м/с',anchor='e',fill='#d00000',font=('Times New Roman',10,'bold'))
+        if 'tilt_deg' in names:
+            y=y_of(60); graph.create_line(x0,y,x1,y,fill='#d00000',width=2,dash=(5,3)); graph.create_text(x1-4,y-8,text='60°',anchor='e',fill='#d00000',font=('Times New Roman',10,'bold'))
         for j,k in enumerate(names):
-            color=('#283f59','#65727e','#111111')[j];dash=(None,(6,3),(2,3))[j];prev=None
+            color=TRACE_COLORS[j%len(TRACE_COLORS)];prev=None
             for t,r in history:
-                v=r.get(k)
-                if t<t0 or not isinstance(v,(int,float)):prev=None;continue
-                xy=(x0+(x1-x0)*(t-t0)/(t1-t0),y1-(y1-y0)*(v-lo)/(hi-lo))
-                if prev and t-prev[0]<=max(.75,3/rate):graph.create_line(*prev[1],*xy,fill=color,width=1.6,dash=dash)
-                else:graph.create_oval(xy[0]-2,xy[1]-2,xy[0]+2,xy[1]+2,fill=color,outline='')
+                v=_num(r,k)
+                if t<t0 or v is None:prev=None;continue
+                xy=(x0+(x1-x0)*(t-t0)/(t1-t0),y_of(v))
+                if prev and t-prev[0]<=max(.75,3/rate):graph.create_line(*prev[1],*xy,fill=color,width=2.8)
+                graph.create_oval(xy[0]-3,xy[1]-3,xy[0]+3,xy[1]+3,fill=color,outline=color)
                 prev=(t,xy)
-            graph.create_text(x0+100*j,y0-12,text=k,anchor='w',fill=color,font=('Times New Roman',10,'bold'))
+            graph.create_text(x0+8+150*j,y0-12,text=k,anchor='w',fill=color,font=('Times New Roman',11,'bold'))
     def tick():
         nonlocal last,last_arrival,last_seq,lost
         if stop.is_set():root.destroy();return
@@ -110,9 +152,17 @@ def gui(messages, closed, stop, rate):
         age=time.monotonic()-last_arrival
         if last is not None:
             stale=age>max(1.5,4/rate)
+            flag=None if stale else warning_of(last)
+            warn.set(flag or 'Норма')
+            warn_label.configure(bg='#ffd6d6' if flag else '#e7f6ec',fg='#8a1000' if flag else '#0b6b32')
+            graph.configure(highlightbackground='#d00000' if flag else '#9aa0a6')
+            hot=set()
+            if flag:
+                hot.update(('vz_down_mps','h_rel_m','tilt_deg','descent_ms','m5','m5_reason'))
             for k in keys:
                 v=last.get(k);s='—' if v is None or stale else (f'{v:.5g}' if isinstance(v,float) else str(v))
-                table.item(k,values=(k,s))
+                table.item(k,values=(k,s),tags=('warn',) if k in hot else ())
+            table.tag_configure('warn',background='#ffd6d6',foreground='#8a1000')
             if not stale:status.set(f"ПК: {last['pc_received_at']} | Цель: {rate:g} Гц | Пропущено GUI: {lost}")
             else:status.set('Нет свежих USB-снимков; значения скрыты (команда выполняется или связь недоступна).')
         draw();root.after(200,tick)
@@ -139,7 +189,7 @@ class LiveTelemetry:
         try:self.messages.put_nowait(m)
         except queue.Full:pass
     def _run(self):
-        previous={};start=time.monotonic();last_log=-1e9;log={};next_tick=start
+        previous={};start=time.monotonic();last_log=-1e9;log={};next_tick=start;fmap=None
         try:
             with ExitStack() as stack:
                 writer=event_writer=None;f=ef=None
@@ -158,6 +208,16 @@ class LiveTelemetry:
                         try:
                             if self.link.image not in (1,2):raise RuntimeError('Application image not connected')
                             row=decode(self.link.ok(0x41,timeout=.6));row['pc_received_at']=now_iso()
+                            if fmap is None:
+                                try: fmap=self.link.fields()
+                                except Exception: fmap={}
+                            for key in FUSION:
+                                entry=fmap.get(key) if fmap else None
+                                row[key]=self.link.field_value(entry) if entry else None
+                            if row.get('m5') is not None:
+                                reason=int(row.get('m5_reason') or 0)
+                                why='+'.join(n for n,b in (('descent',1),('tilt',2)) if reason & b)
+                                publish('M5_PAD', ('HIGH '+why).strip() if row['m5'] else 'LOW')
                             if time.monotonic()-last_log>=1:
                                 try:log=status_fields(self.link.log_info());publish('LOG_STATUS','AVAILABLE')
                                 except Exception:log={};publish('LOG_STATUS','UNAVAILABLE')

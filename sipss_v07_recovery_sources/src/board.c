@@ -2,8 +2,9 @@
 #include "clock.h"
 #include "stm32f4xx_hal.h"
 
-/* SpeedyBee F405 V4, USB-powered sensor bench only.
- * No motor/actuator GPIO is initialized or driven by this module. */
+/* SpeedyBee F405 V4. The silk-screen M5 pad is PC8 (Betaflight MOTOR5).
+ * PB0 on this board is M3 and is left untouched. PC8 is held low until
+ * gate_set(1). The LED is still not driven. */
 static SPI_HandleTypeDef spi;
 static I2C_HandleTypeDef i2c;
 static uint8_t imu_id, baro_id, baro_addr, imu_init_ok, baro_init_ok;
@@ -12,7 +13,21 @@ static int spi_ok, i2c_ok;
 
 uint32_t board_millis(void) { return millis(); }
 void board_delay_ms(uint32_t ms) { HAL_Delay(ms); }
-void gate_set(int on) { (void)on; }
+static void gate_gpio_init(void)
+{
+    GPIO_InitTypeDef g = {0};
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, GPIO_PIN_RESET);
+    g.Pin = GPIO_PIN_8;
+    g.Mode = GPIO_MODE_OUTPUT_PP;
+    g.Pull = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOC, &g);
+}
+void gate_set(int on)
+{
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
 void led_set(int on) { (void)on; }
 /* Text UART is intentionally disabled in this sensor-only revision. */
 void uart_puts(const char *text) { (void)text; }
@@ -116,6 +131,7 @@ static int init_baro(void)
 }
 void board_init(void)
 {
+    gate_gpio_init();
     buses_init();
     imu_init_ok = init_imu();
     baro_init_ok = init_baro();

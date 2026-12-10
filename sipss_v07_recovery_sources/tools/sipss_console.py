@@ -320,6 +320,24 @@ class Console(cmd.Cmd):
         slot,path=arg.strip().split(maxsplit=1)
         if slot not in ('fw1','fw2'): raise ValueError('Expected fw1 or fw2')
         self.link.update(int(slot[-1]),path.strip('"'))
+    def do_m5(self,arg):
+        """m5 on | off | auto | status — SpeedyBee pad M5 is PC8"""
+        op=arg.strip()
+        fields=self.link.fields()
+        if 'm5_mode' not in fields: raise RuntimeError('This image has no M5 pad control; flash the new firmware')
+        entry=fields['m5_mode']
+        names={0:'auto',1:'on',2:'off'}
+        if op in ('','status'):
+            mode=self.link.field_value(entry)
+            cond=self.link.field_value(fields['m5']) if 'm5' in fields else None
+            print(f'pad M5 (PC8) = {names.get(mode, mode)}; condition m5 = {cond}')
+            return
+        value={'on':1,'off':2,'auto':0}.get(op)
+        if value is None: raise ValueError('m5 on | off | auto | status')
+        i,rw,typ,ext=entry
+        if not (rw and ext and typ==0): raise RuntimeError('Unexpected M5 field format')
+        self.link.ok(XSET,struct.pack('<BI',i,value))
+        print('[OK] pad M5', op, '(PC8). on/off overrides the estimate until auto')
     def do_sim(self,arg):
         """sim on|off — RAM-only simulation flag; no GPIO changes"""
         if arg not in ('on','off'): raise ValueError('sim on|off')

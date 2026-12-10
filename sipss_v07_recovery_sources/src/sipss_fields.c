@@ -11,6 +11,7 @@
 #include "sensor_bench.h"
 #include "bench_log.h"
 #include "bench_uart.h"
+#include "dyn_state.h"
 #endif
 static uint32_t test_parameter=123;
 static uint32_t sim_state;
@@ -44,7 +45,14 @@ static const struct {const char *name;uint8_t rw,type;} extra[]={
     {"log_rate_hz",1,TYPE_U32},{"log_active",0,TYPE_BOOL},{"log_records",0,TYPE_U32},
     {"log_size",0,TYPE_U32},{"log_capacity",0,TYPE_U32},{"log_dirty",0,TYPE_BOOL},
     {"log_layout_ok",0,TYPE_BOOL},{"log_io_error",0,TYPE_BOOL},
-    {"uart_tx_enabled",1,TYPE_U32},{"uart_tx_sent",0,TYPE_U32},{"uart_tx_dropped",0,TYPE_U32}
+    {"uart_tx_enabled",1,TYPE_U32},{"uart_tx_sent",0,TYPE_U32},{"uart_tx_dropped",0,TYPE_U32},
+    /* Order matches dyn_state.h readings. m5_reason bit0 = descent, bit1 = tilt. */
+    {"h_rel_m",0,TYPE_F32},{"vz_down_mps",0,TYPE_F32},
+    {"h_sigma_m",0,TYPE_F32},{"vz_sigma_mps",0,TYPE_F32},
+    {"tilt_deg",0,TYPE_F32},{"tilt_sigma_deg",0,TYPE_F32},
+    {"descent_ms",0,TYPE_U32},{"m5",0,TYPE_BOOL},{"m5_reason",0,TYPE_U32},
+    /* 0 auto (condition), 1 force PC8/M5 high, 2 force it low. */
+    {"m5_mode",1,TYPE_U32}
 };
 #define LEGACY_COUNT (sizeof fields/sizeof fields[0])
 #define EXT_COUNT (LEGACY_COUNT+sizeof extra/sizeof extra[0])
@@ -54,6 +62,8 @@ static int ext_value(unsigned i,uint32_t *v){
     if(i<LEGACY_COUNT){*v=value(i);return 1;}
     i-=LEGACY_COUNT;
     if(i<13)return sensor_bench_value(i,v);
+    if(i>=24 && i<24u+DYN_READING_COUNT)return dyn_state_reading(i-24u,v);
+    if(i==33){*v=dyn_state_mode();return 1;}
     switch(i){
     case 13:*v=sensor_bench_rate();break;
     case 14:*v=!!(bench_log_flags()&1);break;
@@ -84,6 +94,7 @@ static int bench_handle(uint8_t cmd,uint8_t seq,const uint8_t *p,uint16_t n){
             if(i==5)test_parameter=v;
             else if(i==LEGACY_COUNT+13){if(bench_log_flags()&1){protocol_status(cmd,seq,4);return 1;}if(!sensor_bench_set_rate(v)){protocol_status(cmd,seq,1);return 1;}}
             else if(i==LEGACY_COUNT+21){if(!bench_uart_set(v)){protocol_status(cmd,seq,1);return 1;}}
+            else if(i==LEGACY_COUNT+33){if(!dyn_state_set_mode(v)){protocol_status(cmd,seq,1);return 1;}}
             else {protocol_status(cmd,seq,4);return 1;}
         }
         if(!ext_value(i,&v)){protocol_status(cmd,seq,7);return 1;}

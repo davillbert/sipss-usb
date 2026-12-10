@@ -1,0 +1,1 @@
+pc_received_at,uptime_ms,imu_id,baro_id,baro_addr,imu_init,baro_init,imu_valid,baro_valid,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,imu_temp_c,baro_temp_c,pressure_pa,log_active,log_records,log_capacity,log_rate_hz,log_dirty,log_layout_ok,log_io_error,log_full,h_rel_m,vz_down_mps,h_sigma_m,vz_sigma_mps,tilt_deg,tilt_sigma_deg,descent_ms,m5,m5_reason

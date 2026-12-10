@@ -31,6 +31,12 @@ void sensor_bench_poll(void){
     uint32_t after=bench_log_count();
     bench_uart_sample(raw,after>before?before:UINT32_MAX);
 }
+void sensor_bench_latest(sensor_latest_t *out){
+    if(!out)return;
+    out->imu=imu; out->baro=baro;
+    out->imu_fresh=(uint8_t)fresh(have_imu,imu_stamp,imu_age_max());
+    out->baro_fresh=(uint8_t)fresh(have_baro,baro_stamp,baro_age_max());
+}
 void sensor_bench_snapshot(uint8_t out[48]){
     for(unsigned i=0;i<48;i++)out[i]=cache[i];
     out[1]&=3u;

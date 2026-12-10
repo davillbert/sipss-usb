@@ -33,6 +33,8 @@ set(APP_SOURCES
     src/bench_uart.c
     src/sensor_convert.c
     src/bench_log.c
+    src/dyn_state.c
+    src/recovery_run.c
     ${HAL_DIR}/Src/stm32f4xx_hal_i2c.c
     ${HAL_DIR}/Src/stm32f4xx_hal_spi.c
 )
@@ -63,6 +65,7 @@ function(add_sipss_image name linker origin slot opt)
         --specs=nosys.specs
         --specs=nano.specs
     )
+    target_link_libraries(${name} PRIVATE m)
     add_custom_command(TARGET ${name} POST_BUILD
         COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${name}> $<TARGET_FILE_DIR:${name}>/${name}.hex
         COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${name}> $<TARGET_FILE_DIR:${name}>/${name}.bin
