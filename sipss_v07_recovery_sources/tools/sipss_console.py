@@ -282,7 +282,7 @@ class Console(cmd.Cmd):
                 print(name,"=",self.link.field_value(fields[name]))
         else: raise ValueError("uart on | off | status")
     def do_telemetry(self,arg):
-        """telemetry on [path.csv] | off | status | rate <Hz> — separate read-only PC window"""
+        """telemetry on [path.csv] | off | status | ack | rate <Hz> — separate read-only PC window"""
         op,_,rest=arg.strip().partition(' ');rest=rest.strip()
         if op=='on':
             if self.telemetry and self.telemetry.running(): raise ValueError('Telemetry already running')
@@ -291,6 +291,11 @@ class Console(cmd.Cmd):
             self.telemetry=LiveTelemetry(self.link,self.usb_lock,getattr(self,'telemetry_rate',5),rest.strip('"') or None)
             self.telemetry.start()
             print('[OK] telemetry window started; USB stays owned by console')
+            print('[INFO] PC warning journal:',self.telemetry.warning_path)
+        elif op=='ack' and not rest:
+            if not self.telemetry:raise ValueError('Start telemetry first')
+            self.telemetry.acknowledge_warning()
+            print('[INFO] PC acknowledgement requested; see telemetry window. No board command sent.')
         elif op=='off' and not rest:self.stop_telemetry()
         elif op=='status' and not rest:
             x=self.telemetry
@@ -301,7 +306,7 @@ class Console(cmd.Cmd):
             rate=float(rest)
             if not 0.5<=rate<=10:raise ValueError('Expected 0.5–10 Hz')
             self.telemetry_rate=rate;print('[OK] PC telemetry rate',rate,'Hz')
-        else:raise ValueError('telemetry on [path.csv] | off | status | rate <Hz>')
+        else:raise ValueError('telemetry on [path.csv] | off | status | ack | rate <Hz>')
     def do_boot(self,arg):
         """boot — enter bootloader and hold it"""
         self.link.boot()

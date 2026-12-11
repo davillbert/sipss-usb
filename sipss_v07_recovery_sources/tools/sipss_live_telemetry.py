@@ -2,8 +2,11 @@
 No actuator commands. Cached snapshots are not exact Flash journal records.
 """
 import csv
+import math
 import multiprocessing as mp
 import queue
+import re
+import uuid
 import threading
 import time
 from collections import deque
@@ -75,10 +78,40 @@ def health_states(row):
                 'FLASH_RECORDING': 'ACTIVE' if row['log_active'] else 'STOPPED'} if 'log_io_error' in row else {})}
 
 
-def gui(messages, closed, stop, rate):
+class WarningHistory:
+    """PC-only bookkeeping for the existing displayed warning, not a board command."""
+    def __init__(self):
+        self.active_key = None
+        self.last_at = None
+        self.last_text = None
+        self.last_uptime = None
+        self.ack_at = None
+        self.count = 0
+
+    def observe(self, flag, at, uptime=None):
+        # The existing display contains changing numerical readings. They are not new events.
+        key = re.sub(r"[-+]?\d+(?:[.,]\d+)?", "#", flag) if flag else None
+        if key == self.active_key:
+            return None
+        self.active_key = key
+        if key is None:
+            return 'WARNING_DISPLAY_CLEARED', 'Предупреждение больше не отображается'
+        self.last_at, self.last_text, self.last_uptime = at, flag, uptime
+        self.ack_at = None
+        self.count += 1
+        return 'WARNING_OBSERVED', flag
+
+    def acknowledge(self, at):
+        if self.active_key is None or self.ack_at is not None:
+            return None
+        self.ack_at = at
+        return 'WARNING_ACK_PC', 'Просмотрено оператором; состояние платы не изменено'
+
+
+def gui(messages, closed, stop, rate, warning_path, acknowledgements):
     import tkinter as tk
     from tkinter import ttk
-    root=tk.Tk(); root.title('SIPSS | Телеметрия стенда'); root.geometry('1050x790'); root.configure(bg='white')
+    root=tk.Tk(); root.title('SIPSS | Телеметрия стенда'); root.geometry('1280x880'); root.minsize(900,650); root.configure(bg='white')
     root.option_add('*Font', ('Times New Roman',12))
     style=ttk.Style(root); style.theme_use('clam')
     style.configure('.', background='white', foreground='#20252a', font=('Times New Roman',12))
@@ -92,27 +125,102 @@ def gui(messages, closed, stop, rate):
     left=ttk.Frame(body);left.pack(side='left',fill='y',padx=(0,12))
     table=ttk.Treeview(left,columns=('name','value'),show='headings',height=28)
     table.heading('name',text='Параметр');table.heading('value',text='Значение')
-    table.column('name',width=160,stretch=False);table.column('value',width=155,stretch=False);table.pack(fill='y')
+    table.column('name',width=160,stretch=False);table.column('value',width=155,stretch=False)
+    table_scroll=ttk.Scrollbar(left,orient='vertical',command=table.yview);table.configure(yscrollcommand=table_scroll.set)
+    table_scroll.pack(side='right',fill='y');table.pack(side='left',fill='y',expand=True)
     keys=('uptime_ms',*CHANNELS,*FUSION,'imu_init','baro_init','imu_valid','baro_valid','log_active','log_records','log_capacity','log_rate_hz','log_io_error','log_dirty','log_layout_ok','log_full')
     for key in keys: table.insert('','end',iid=key,values=(key,'—'))
     right=ttk.Frame(body); right.pack(side='left',fill='both',expand=True)
-    selected=tk.StringVar(value=next(iter(GROUPS)))
-    ttk.Combobox(right,textvariable=selected,values=list(GROUPS),state='readonly').pack(fill='x')
-    warn=tk.StringVar(value='Норма')
+    warn=tk.StringVar(value='Ожидание данных…')
     warn_label=tk.Label(right,textvariable=warn,bg='#e7f6ec',fg='#0b6b32',font=('Times New Roman',16,'bold'),anchor='w',padx=8,pady=6)
     warn_label.pack(fill='x',pady=(6,0))
-    graph=tk.Canvas(right,bg='white',highlightthickness=2,highlightbackground='#9aa0a6',height=320); graph.pack(fill='both',expand=True,pady=5)
+    details=tk.StringVar(value='Последнее предупреждение: —')
+    ttk.Label(right,textvariable=details,wraplength=690,justify='left').pack(fill='x',pady=(4,2))
+    ack_button=ttk.Button(right,text='Отметить просмотренным (ПК)',state='disabled')
+    ack_button.pack(anchor='w',pady=(0,3))
+    ttk.Label(right,text='Просмотрено ≠ устранено. M5 отображает состояние платы; подтверждение его не меняет.',wraplength=650).pack(anchor='w')
+    controls=ttk.LabelFrame(right,text='Графики (можно выбрать несколько)',padding=5);controls.pack(fill='x',pady=(4,2))
+    selected={name:tk.BooleanVar(value=i==0) for i,name in enumerate(GROUPS)}
+    options=ttk.Frame(controls);options.pack(fill='x')
+    for i,(name,var) in enumerate(selected.items()):
+        ttk.Checkbutton(options,text=name,variable=var,command=lambda:rebuild_graphs()).grid(row=i//3,column=i%3,sticky='w',padx=4)
+    actions=ttk.Frame(controls);actions.pack(fill='x')
+    columns=tk.StringVar(value='2')
+    ttk.Label(actions,text='Колонки:').pack(side='left')
+    selector=ttk.Combobox(actions,textvariable=columns,values=('1','2'),state='readonly',width=3)
+    selector.pack(side='left',padx=4);selector.bind('<<ComboboxSelected>>',lambda e:rebuild_graphs())
+    def select_all(value):
+        for var in selected.values():var.set(value)
+        rebuild_graphs()
+    ttk.Button(actions,text='Все',command=lambda:select_all(True)).pack(side='left',padx=4)
+    ttk.Button(actions,text='Снять все',command=lambda:select_all(False)).pack(side='left',padx=4)
+    viewport=ttk.Frame(right);viewport.pack(fill='both',expand=True,pady=4)
+    scroll=tk.Canvas(viewport,bg='white',highlightthickness=0)
+    bar=ttk.Scrollbar(viewport,orient='vertical',command=scroll.yview)
+    scroll.configure(yscrollcommand=bar.set);bar.pack(side='right',fill='y');scroll.pack(side='left',fill='both',expand=True)
+    grid=ttk.Frame(scroll);window_id=scroll.create_window((0,0),window=grid,anchor='nw')
+    grid.bind('<Configure>',lambda e:scroll.configure(scrollregion=scroll.bbox('all')))
+    scroll.bind('<Configure>',lambda e:scroll.itemconfigure(window_id,width=e.width))
+    def wheel(e):
+        scroll.yview_scroll(-1 if e.delta>0 or getattr(e,'num',0)==4 else 1,'units')
+        return 'break'
+    def bind_wheel(widget):
+        for name in ('<MouseWheel>','<Button-4>','<Button-5>'):widget.bind(name,wheel)
+    bind_wheel(scroll);bind_wheel(grid)
+    graphs={}
+    def rebuild_graphs():
+        for child in grid.winfo_children():child.destroy()
+        graphs.clear()
+        chosen=[name for name,var in selected.items() if var.get()]
+        ncol=min(int(columns.get()),max(1,len(chosen)))
+        for col in range(2):grid.columnconfigure(col,weight=int(col<ncol),uniform='charts' if col<ncol else '')
+        if not chosen:ttk.Label(grid,text='Выберите группы графиков выше.').grid(row=0,column=0,sticky='w',padx=8,pady=12)
+        for i,name in enumerate(chosen):
+            frame=ttk.LabelFrame(grid,text=name,padding=3);frame.grid(row=i//ncol,column=i%ncol,sticky='nsew',padx=3,pady=3)
+            graph=tk.Canvas(frame,bg='white',highlightthickness=1,highlightbackground='#9aa0a6',height=230 if len(chosen)>1 else 340,width=180)
+            graph.pack(fill='both',expand=True);graphs[name]=graph
+            bind_wheel(frame);bind_wheel(graph)
+        scroll.yview_moveto(0)
+    rebuild_graphs()
     ttk.Label(right,text='Диагностические события',font=('Times New Roman',14,'bold')).pack(anchor='w')
-    events=tk.Text(right,height=9,wrap='word',bg='white',fg='#20252a',font=('Times New Roman',11),state='disabled');events.pack(fill='x')
+    events=tk.Text(right,height=6,wrap='word',bg='white',fg='#20252a',font=('Times New Roman',11),state='disabled');events.pack(fill='x')
     history=deque(maxlen=max(100,int(rate*60)));last=None;last_arrival=0.;start=time.monotonic();last_seq=None;lost=0
     def event(msg):
         events.configure(state='normal');events.insert('end',msg+'\n');events.see('end')
         if int(events.index('end-1c').split('.')[0])>500:events.delete('1.0','2.0')
         events.configure(state='disabled')
-    def draw():
+    warnings=WarningHistory()
+    journal_error=None
+    def warning_event(at, code, state):
+        nonlocal journal_error
+        event(f'{at}  {code}: {state}')
+        try:
+            path=Path(warning_path)
+            new=not path.exists()
+            with path.open('a',encoding='utf-8',newline='') as f:
+                writer=csv.writer(f)
+                if new:writer.writerow(('at','code','state','warning_count','observed_at_pc','observed_uptime_ms'))
+                writer.writerow((at,code,state,warnings.count,warnings.last_at,warnings.last_uptime))
+            journal_error=None
+        except OSError as exc:
+            journal_error=str(exc)
+            event('WARNING_JOURNAL_ERROR: '+journal_error)
+    def fresh():
+        return last is not None and time.monotonic()-last_arrival<=max(1.5,4/rate)
+    def available(row):
+        return row is not None and any(row.get(k) is not None for k in ('m5','m5_reason','vz_down_mps','tilt_deg','descent_ms'))
+    def acknowledge():
+        if not fresh() or not available(last):
+            event(now_iso()+'  WARNING_ACK_PC: отклонено — нет свежих данных')
+            return
+        at=now_iso(); result=warnings.acknowledge(at)
+        if result:warning_event(at,*result)
+        else:event(at+'  WARNING_ACK_PC: нет нового предупреждения для подтверждения')
+    ack_button.configure(command=acknowledge)
+    def draw(graph, group):
         graph.delete('all'); w=max(graph.winfo_width(),200);h=max(graph.winfo_height(),180)
-        x0,y0,x1,y1=65,25,w-15,h-50
-        names=GROUPS[selected.get()]; vals=[v for _,r in history for k in names if (v:=_num(r,k)) is not None]
+        x0,y0,x1,y1=65,20+16*((len(GROUPS[group])-1)//2+1),w-15,h-44
+        names=GROUPS[group]; vals=[v for _,r in history for k in names if (v:=_num(r,k)) is not None and math.isfinite(v)]
         lo=min(vals) if vals else 0.;hi=max(vals) if vals else 1.
         if 'vz_down_mps' in names: lo,hi=min(lo,0.),max(hi,12.)
         if 'tilt_deg' in names: lo,hi=min(lo,0.),max(hi,75.)
@@ -129,15 +237,19 @@ def gui(messages, closed, stop, rate):
         if 'tilt_deg' in names:
             y=y_of(60); graph.create_line(x0,y,x1,y,fill='#d00000',width=2,dash=(5,3)); graph.create_text(x1-4,y-8,text='60°',anchor='e',fill='#d00000',font=('Times New Roman',10,'bold'))
         for j,k in enumerate(names):
-            color=TRACE_COLORS[j%len(TRACE_COLORS)];prev=None
+            color=TRACE_COLORS[j%len(TRACE_COLORS)];prev=None;segment=[]
+            def flush():
+                if len(segment)>=4:graph.create_line(*segment,fill=color,width=1.8)
+                elif len(segment)==2:
+                    x,y=segment;graph.create_oval(x-2,y-2,x+2,y+2,fill=color,outline=color)
+                segment.clear()
             for t,r in history:
                 v=_num(r,k)
-                if t<t0 or v is None:prev=None;continue
-                xy=(x0+(x1-x0)*(t-t0)/(t1-t0),y_of(v))
-                if prev and t-prev[0]<=max(.75,3/rate):graph.create_line(*prev[1],*xy,fill=color,width=2.8)
-                graph.create_oval(xy[0]-3,xy[1]-3,xy[0]+3,xy[1]+3,fill=color,outline=color)
-                prev=(t,xy)
-            graph.create_text(x0+8+150*j,y0-12,text=k,anchor='w',fill=color,font=('Times New Roman',11,'bold'))
+                if t<t0 or v is None or not math.isfinite(v):flush();prev=None;continue
+                if prev is not None and t-prev>max(.75,3/rate):flush()
+                segment.extend((x0+(x1-x0)*(t-t0)/(t1-t0),y_of(v)));prev=t
+            flush()
+            graph.create_text(x0+4+(x1-x0)/2*(j%2),10+16*(j//2),text=k,anchor='w',fill=color,font=('Times New Roman',10,'bold'))
     def tick():
         nonlocal last,last_arrival,last_seq,lost
         if stop.is_set():root.destroy();return
@@ -148,24 +260,43 @@ def gui(messages, closed, stop, rate):
             elif m['type']=='sample':
                 if last_seq is not None:lost+=max(0,m['seq']-last_seq-1)
                 last_seq=m['seq'];last=m['row'];last_arrival=time.monotonic();history.append((m['elapsed'],last))
+                if available(last):
+                    at=last['pc_received_at']; change=warnings.observe(warning_of(last),at,last.get('uptime_ms'))
+                    if change:warning_event(at,*change)
             elif m['type']=='status':status.set(m['text'])
+        for _ in range(32):
+            try:acknowledgements.get_nowait()
+            except queue.Empty:break
+            acknowledge()
         age=time.monotonic()-last_arrival
         if last is not None:
             stale=age>max(1.5,4/rate)
-            flag=None if stale else warning_of(last)
-            warn.set(flag or 'Норма')
-            warn_label.configure(bg='#ffd6d6' if flag else '#e7f6ec',fg='#8a1000' if flag else '#0b6b32')
-            graph.configure(highlightbackground='#d00000' if flag else '#9aa0a6')
+            unknown=stale or not available(last)
+            flag=None if unknown else warning_of(last)
+            title = 'Нет актуальных данных' if unknown else (flag or 'Нет активного предупреждения')
+            if flag and warnings.ack_at:
+                title += ' — ПРОСМОТРЕНО (активно)'
+            warn.set(title)
+            warn_label.configure(bg='#eeeeee' if unknown else ('#ffd6d6' if flag else '#e7f6ec'),fg='#555555' if unknown else ('#8a1000' if flag else '#0b6b32'))
+            # Do not imply that every measurement is abnormal because an alert exists.
+            # Preserve the active warning banner and the actual reported M5 status.
             hot=set()
-            if flag:
-                hot.update(('vz_down_mps','h_rel_m','tilt_deg','descent_ms','m5','m5_reason'))
+            if not unknown and (last.get('m5') or last.get('m5_reason')):
+                hot.update(('m5','m5_reason'))
             for k in keys:
                 v=last.get(k);s='—' if v is None or stale else (f'{v:.5g}' if isinstance(v,float) else str(v))
                 table.item(k,values=(k,s),tags=('warn',) if k in hot else ())
             table.tag_configure('warn',background='#ffd6d6',foreground='#8a1000')
             if not stale:status.set(f"ПК: {last['pc_received_at']} | Цель: {rate:g} Гц | Пропущено GUI: {lost}")
             else:status.set('Нет свежих USB-снимков; значения скрыты (команда выполняется или связь недоступна).')
-        draw();root.after(200,tick)
+        details.set('Последнее предупреждение (ПК): '+(warnings.last_at or '—')+
+                    (' | uptime: '+str(warnings.last_uptime)+' мс' if warnings.last_uptime is not None else '')+
+                    '\nПодтверждение: '+(warnings.ack_at or ('Не просмотрено' if warnings.last_at else '—'))+
+                    ' | Событий: '+str(warnings.count)+
+                    ('\nОшибка записи: '+journal_error if journal_error else ''))
+        ack_button.configure(state='normal' if fresh() and available(last) and warnings.active_key is not None and warnings.ack_at is None else 'disabled')
+        for group,graph in graphs.items():draw(graph,group)
+        root.after(200,tick)
     def close():closed.set();root.destroy()
     root.protocol('WM_DELETE_WINDOW',close)
     try:tick();root.mainloop()
@@ -179,12 +310,18 @@ class LiveTelemetry:
         if self.path and self.path.suffix.lower()!='.csv':raise ValueError('Expected .csv path')
         self.event_path=self.path.with_name(self.path.stem+'.events.csv') if self.path else None
         if self.path and (self.path.exists() or self.event_path.exists()):raise ValueError('Telemetry file already exists; choose a new name')
-        ctx=mp.get_context('spawn');self.messages=ctx.Queue(maxsize=128);self.closed=ctx.Event();self.stop_gui=ctx.Event();self.stop=threading.Event()
-        self.process=ctx.Process(target=gui,args=(self.messages,self.closed,self.stop_gui,rate),daemon=True)
+        self.warning_path=(self.path.with_name(self.path.stem+'.warnings.csv') if self.path else Path('telemetry_'+time.strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:8]+'.warnings.csv')).resolve()
+        if self.warning_path.exists():raise ValueError('Warning journal already exists; choose a new name')
+        ctx=mp.get_context('spawn');self.acknowledgements=ctx.Queue(maxsize=16);self.messages=ctx.Queue(maxsize=128);self.closed=ctx.Event();self.stop_gui=ctx.Event();self.stop=threading.Event()
+        self.process=ctx.Process(target=gui,args=(self.messages,self.closed,self.stop_gui,rate,self.warning_path,self.acknowledgements),daemon=True)
         self.thread=threading.Thread(target=self._run,daemon=True);self.error=None;self.samples=0
     def start(self):
         self.process.start();self.thread.start()
     def running(self):return self.thread.is_alive() and self.process.is_alive() and not self.closed.is_set()
+    def acknowledge_warning(self):
+        if not self.running():raise RuntimeError('Telemetry window is not running')
+        try:self.acknowledgements.put_nowait(True)
+        except queue.Full:raise RuntimeError('Acknowledgement queue is full')
     def send(self,m):
         try:self.messages.put_nowait(m)
         except queue.Full:pass
@@ -237,3 +374,4 @@ class LiveTelemetry:
         self.process.join(timeout=2)
         if self.process.is_alive():self.process.terminate();self.process.join(timeout=1)
         self.messages.cancel_join_thread();self.messages.close()
+        self.acknowledgements.cancel_join_thread();self.acknowledgements.close()
